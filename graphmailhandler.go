@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/mail"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -42,7 +45,7 @@ func newGraphMailHandler(config *appConfig) (*graphMailHandler, error) {
 	return &graphMailHandler{
 		config:  config,
 		cred:    cred,
-		client:  &http.Client{Timeout: graphRequestTimeout},
+		client:  &http.Client{Timeout: graphRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		timeout: graphRequestTimeout,
 	}, nil
 }
@@ -64,6 +67,10 @@ func (h *graphMailHandler) handleMessage(ctx context.Context, msg *mail.Message)
 		return fmt.Errorf("GetToken: %w", err)
 	}
 
+	start := time.Now()
+	defer func() {
+		slog.InfoContext(ctx, "Graph request", "id", ctx.Value(submissionKey{}), "elapsed", time.Since(start))
+	}()
 	if err := sendRawMimeMail(ctx, h.client, accessToken.Token, h.config.SenderEmail, mimeMessage); err != nil {
 		return fmt.Errorf("sendRawMimeMail: %w", err)
 	}
@@ -118,8 +125,42 @@ func sendRawMimeMail(ctx context.Context, client *http.Client, accessToken strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		return fmt.Errorf("sendMail failed: %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		failure := &graphError{status: resp.StatusCode}
+		body := io.LimitReader(resp.Body, 64*1024)
+		if resp.StatusCode == http.StatusBadRequest {
+			var payload struct{ Error struct{ Code string } }
+			if json.NewDecoder(body).Decode(&payload) == nil {
+				switch payload.Error.Code {
+				case "ErrorInvalidRecipients", "ErrorMimeContentInvalidBase64String", "ErrorInvalidMimeContent", "ErrorMessageSizeExceeded":
+					failure.code = payload.Error.Code
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, body)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			failure.retryAt = retryDeadline(resp.Header.Get("Retry-After"), time.Now())
+		}
+		return failure
 	}
 	return nil
+}
+
+type graphError struct {
+	status  int
+	code    string
+	retryAt time.Time
+}
+
+func (e *graphError) Error() string {
+	return fmt.Sprintf("sendMail failed: %d %s", e.status, http.StatusText(e.status))
+}
+
+func retryDeadline(value string, now time.Time) time.Time {
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return now.Add(time.Duration(seconds) * time.Second)
+	}
+	if deadline, err := http.ParseTime(value); err == nil {
+		return deadline
+	}
+	return time.Time{}
 }

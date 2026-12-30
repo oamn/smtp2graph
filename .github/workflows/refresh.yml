@@ -1,0 +1,54 @@
+name: Refresh Go and container pins
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Resolve patch and multi-platform image digests
+        run: |
+          current=$(awk '/^go / {print $2}' go.mod)
+          patch=$(go list -m -versions go | tr ' ' '\n' |
+            awk -F. -v minor="${current%.*}" 'NF == 3 && $1 "." $2 == minor && $3 ~ /^[0-9]+$/ {print}' |
+            sort -V | tail -1)
+          [[ -n $patch && ${patch##*.} -ge ${current##*.} ]]
+          digest() {
+            docker buildx imagetools inspect "$1" | awk '/^Digest:/ {print $2}'
+          }
+          builder=$(digest "golang:$patch")
+          runtime=$(digest registry.access.redhat.com/ubi9/ubi-micro:latest)
+          [[ $builder =~ ^sha256:[a-f0-9]{64}$ && $runtime =~ ^sha256:[a-f0-9]{64}$ ]]
+          go mod edit -go="$patch"
+          echo "golang $patch" > .tool-versions
+          sed -i -E "s|golang:[^ ]+ AS builder|golang:$patch@$builder AS builder|;s|ubi-micro:latest@.*|ubi-micro:latest@$runtime|" Dockerfile
+          go mod tidy -diff
+      - name: Propose updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --quiet && exit 0
+          branch="refresh-build-pins-$GITHUB_RUN_ID"
+          pending=$(gh pr list --base main --state open --json headRefName --jq '.[].headRefName | select(startswith("refresh-build-pins-"))')
+          if [[ -n $pending ]]; then
+            echo "Review the existing build pins PR first."
+            exit 0
+          fi
+          git switch -c "$branch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Refresh Go and container pins" -- go.mod .tool-versions Dockerfile
+          git push origin "$branch"
+          gh pr create --draft --base main --head "$branch" --fill
