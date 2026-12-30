@@ -49,12 +49,13 @@ To allow smtp2graph to relay emails via Microsoft 365, you must register an appl
 - The app must have `Mail.Send` application permission (not delegated).
 - Admin consent is required for application permissions.
 
-3. **Set environment variables:**
+### Environment variables
+
    - `ENTRA_CLIENT_ID` (Microsoft Entra App registration client ID, required)
    - `ENTRA_TENANT_ID` (Microsoft Entra Directory/tenant ID, required)
    - `ENTRA_CLIENT_SECRET` (Microsoft Entra App registration client secret, required)
    - `SENDER_EMAIL` (Email address used as sender, required)
-   - `SENDER_PASSWORD` (Password for the sender email, required)
+   - `SENDER_PASSWORD` (Local SMTP relay password, required)
    - `SMTP_SERVER_ADDR` (SMTP listen address, default: `:1025`)
    - `SMTP_SERVER_DOMAIN` (SMTP server domain, default: `localhost`)
    - `SMTP_MAX_MESSAGE_BYTES` (Maximum allowed message size in bytes, default and maximum: `2900000`; keeps the base64-encoded MIME request within Microsoft Graph's 4 MB write limit)
@@ -75,7 +76,7 @@ docker run --rm \
   -e SENDER_EMAIL=... \
   -e SENDER_PASSWORD=... \
   -e SMTP_SERVER_ADDR=:1025 \
-  -p 1025:1025 \
+  -p 127.0.0.1:1025:1025 \
   ghcr.io/oamn/smtp2graph:latest
 ```
 
@@ -93,12 +94,17 @@ Send an email using any SMTP client (e.g., `swaks`, `ncat`, or a script):
 swaks --to user@example.com --from sender@example.com --server localhost:1025 --auth
 ```
 
+## Delivery and operations
+
+- Authenticate using AUTH PLAIN with `SENDER_EMAIL` and `SENDER_PASSWORD`. The listener has no TLS support. Keep the connection private or terminate TLS at a trusted proxy.
+- Only accepted SMTP envelope recipients can receive mail. Matching addresses in To and Cc stay visible, with To taking precedence. The relay removes extra and resent recipients, merges repeated fields, and places remaining recipients in Bcc. Address matching is exact. A malformed address list loses visibility. Plain-text fallback hides all recipients.
+- SMTP 250 after DATA means Graph accepted the request. Final delivery may still fail. The relay has no queue and never retries a submission itself. A timeout can leave the outcome unknown, so a client retry can duplicate a message.
+- Confirmed invalid recipients, excessive size and invalid MIME return 550, 552 and 554 respectively. Other upstream errors return 451. On Graph 429 the process pauses new submissions for Retry-After (one second if missing or invalid). Clients should back off before retrying.
+- Structured submission logs include a process-local ID, input bytes, envelope count, elapsed time, active submissions and status codes. Check repeated 401 or 403 responses against Entra credentials and permissions. Shutdown logs show drain duration. Message content and addresses are excluded from submission logs.
+
 ## Local Development
 
-To develop or test smtp2graph locally, you will need:
-
-- **Go 1.27.5 or newer** (the repository pins Go 1.27.5 in `.tool-versions` for mise)
-- **A Microsoft Entra (Azure AD) application** with Mail.Send permissions (see above for setup)
+Use the Go version in `go.mod` or activate mise with `.tool-versions`. Tests use local SMTP and mocked Graph responses. Only a live relay needs Entra credentials.
 
 Clone this repository and set the required environment variables. You can then build and run the application directly:
 
@@ -116,8 +122,16 @@ To check the current version and build info:
 To run all tests:
 
 ```sh
-go test -v ./...
+go mod tidy -diff
+go vet ./...
+go tool staticcheck ./...
+go tool govulncheck ./...
+go test -race -cover ./...
 ```
+
+### Dependency maintenance
+
+Dependabot checks Go modules including govulncheck. The weekly refresh workflow proposes draft PRs for Go patches within the current minor release and both image digests. Enable GitHub Actions PR creation in repository settings. Check CI before merging automated updates. PR builds target Linux amd64 and arm64.
 
 ## License
 

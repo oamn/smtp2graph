@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"io"
+	"log/slog"
+	"net/http"
 	"net/mail"
 	"strings"
-
-	"crypto/subtle"
+	"sync/atomic"
+	"time"
 
 	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
@@ -97,7 +100,11 @@ func (s *smtpSession) Rcpt(to string, opts *smtp.RcptOptions) error {
 	return nil
 }
 
-func (s *smtpSession) Data(r io.Reader) error {
+type submissionKey struct{}
+
+var submissionID, activeSubmissions atomic.Int64
+
+func (s *smtpSession) Data(r io.Reader) (result error) {
 	if !s.auth {
 		err := newSMTPError(530, smtp.EnhancedCode{5, 7, 0}, "authentication required")
 		return err
@@ -111,13 +118,28 @@ func (s *smtpSession) Data(r io.Reader) error {
 		return err
 	}
 
+	start := time.Now()
+	id := submissionID.Add(1)
+	activeSubmissions.Add(1)
+	accepted := false
+	var deliveryErr error
+	var size int
+	defer func() {
+		activeSubmissions.Add(-1)
+		if !accepted && result == nil {
+			slog.ErrorContext(s.ctx, "submission interrupted", "id", id, "elapsed", time.Since(start), "active", activeSubmissions.Load())
+			return
+		}
+		logSubmission(s.ctx, id, size, len(s.recipients), time.Since(start), result, deliveryErr)
+	}()
 	b, err := io.ReadAll(r)
+	size = len(b)
 	if err != nil {
 		var smtpErr *smtp.SMTPError
 		if errors.As(err, &smtpErr) {
 			return smtpErr
 		}
-		reportError(s.ctx, err)
+		reportError(s.ctx, errors.New("SMTP read failed"))
 		return newSMTPError(451, smtp.EnhancedCode{4, 3, 0}, "unable to read message data")
 	}
 
@@ -127,15 +149,53 @@ func (s *smtpSession) Data(r io.Reader) error {
 		return smtpErr
 	}
 
-	err = s.handler.handleMessage(s.ctx, msg)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			reportError(s.ctx, err)
-		}
-		return newSMTPError(451, smtp.EnhancedCode{4, 3, 0}, "message delivery failed")
+	deliveryErr = s.handler.handleMessage(context.WithValue(s.ctx, submissionKey{}, id), msg)
+	if deliveryErr == nil {
+		accepted = true
+		return nil
 	}
+	reply := deliveryReply(deliveryErr)
+	if reply.Code == 451 && !errors.Is(deliveryErr, context.Canceled) {
+		var failure *graphError
+		if !errors.As(deliveryErr, &failure) {
+			reportError(s.ctx, errors.New("upstream submission failed"))
+		} else if failure.status != http.StatusTooManyRequests {
+			reportError(s.ctx, failure)
+		}
+	}
+	return reply
+}
 
-	return nil
+func logSubmission(ctx context.Context, id int64, size, recipients int, elapsed time.Duration, result, deliveryErr error) {
+	status := 250
+	var reply *smtp.SMTPError
+	if errors.As(result, &reply) {
+		status = reply.Code
+	}
+	level := slog.LevelInfo
+	if result != nil {
+		level = slog.LevelWarn
+	}
+	logger := slog.With("id", id, "bytes", size, "recipients", recipients, "elapsed", elapsed, "active", activeSubmissions.Load(), "smtp_status", status)
+	var failure *graphError
+	switch {
+	case result == nil:
+		logger = logger.With("graph_status", http.StatusAccepted)
+	case errors.As(deliveryErr, &failure):
+		if failure.localBackoff {
+			logger = logger.With("outcome", "backoff")
+		} else {
+			logger = logger.With("graph_status", failure.status)
+		}
+		if !failure.retryAt.IsZero() {
+			logger = logger.With("retry_at", failure.retryAt)
+		}
+	case errors.Is(deliveryErr, context.DeadlineExceeded):
+		logger = logger.With("outcome", "timeout")
+	case deliveryErr != nil:
+		logger = logger.With("outcome", "upstream_failure")
+	}
+	logger.Log(ctx, level, "submission")
 }
 
 func (s *smtpSession) Reset() {
@@ -150,76 +210,67 @@ func (s *smtpSession) Logout() error {
 func parseMessage(raw []byte, sender *mail.Address, recipients []mail.Address) (*mail.Message, error) {
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		msg, err = plainTextMessage(raw, sender, recipients)
-		if err != nil {
-			return nil, err
-		}
+		msg = &mail.Message{Header: mail.Header{"Subject": {"(no subject)"}, "Content-Type": {"text/plain; charset=utf-8"}}, Body: bytes.NewReader(raw)}
 	}
-
-	normalizeEnvelopeHeaders(msg, sender, recipients)
-	return msg, nil
-}
-
-func plainTextMessage(raw []byte, sender *mail.Address, recipients []mail.Address) (*mail.Message, error) {
-	toList := make([]string, len(recipients))
-	for i, rcpt := range recipients {
-		toList[i] = rcpt.String()
-	}
-
-	var buf bytes.Buffer
-	if sender != nil {
-		buf.WriteString("From: " + sender.String() + "\r\n")
-	}
-	buf.WriteString("To: " + strings.Join(toList, ", ") + "\r\n")
-	buf.WriteString("Subject: (no subject)\r\n")
-	buf.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
-	buf.WriteString("\r\n")
-	buf.Write(raw)
-	return mail.ReadMessage(&buf)
-}
-
-func normalizeEnvelopeHeaders(msg *mail.Message, sender *mail.Address, recipients []mail.Address) {
-	addMissingRecipientsToBcc(msg, recipients)
-
 	if sender != nil && !headerContainsAddress(msg.Header, "From", sender.Address) {
 		msg.Header["From"] = []string{sender.String()}
 	}
+	if err := reconcileRecipients(msg.Header, recipients); err != nil {
+		return nil, err
+	}
+	return msg, nil
 }
 
-func addMissingRecipientsToBcc(msg *mail.Message, recipients []mail.Address) {
-	recipientSet := recipientHeaderSet(msg.Header)
-
-	missingRecipients := make([]string, 0)
-	for _, rcpt := range recipients {
-		if _, found := recipientSet[rcpt.Address]; !found {
-			missingRecipients = append(missingRecipients, rcpt.String())
+// The envelope controls delivery. Headers only choose visibility and display names.
+func reconcileRecipients(header mail.Header, recipients []mail.Address) error {
+	remaining := make(map[string]bool, len(recipients))
+	for _, addr := range recipients {
+		remaining[addr.Address] = true
+	}
+	for key, values := range header {
+		if strings.TrimSpace(key) != key || strings.ContainsAny(key, "\r\n") {
+			return errors.New("invalid header name")
+		}
+		for _, value := range values {
+			if strings.ContainsAny(value, "\r\n") {
+				return errors.New("invalid header value")
+			}
 		}
 	}
-	if len(missingRecipients) == 0 {
-		return
-	}
-
-	oldBcc := msg.Header.Get("Bcc")
-	missingStr := strings.Join(missingRecipients, ", ")
-	if oldBcc != "" {
-		msg.Header["Bcc"] = []string{oldBcc + ", " + missingStr}
-		return
-	}
-	msg.Header["Bcc"] = []string{missingStr}
-}
-
-func recipientHeaderSet(header mail.Header) map[string]struct{} {
-	recipients := make(map[string]struct{})
-	for _, field := range []string{"To", "Cc", "Bcc"} {
-		addrs, err := header.AddressList(field)
-		if err != nil {
-			continue
+	for _, field := range []string{"To", "Cc"} {
+		values := header[field]
+		delete(header, field)
+		var kept []string
+		for _, value := range values {
+			list, err := mail.ParseAddressList(value)
+			if err != nil {
+				continue
+			}
+			for _, addr := range list {
+				if remaining[addr.Address] {
+					kept = append(kept, addr.String())
+					delete(remaining, addr.Address)
+				}
+			}
 		}
-		for _, addr := range addrs {
-			recipients[addr.Address] = struct{}{}
+		if len(kept) > 0 {
+			header[field] = []string{strings.Join(kept, ", ")}
 		}
 	}
-	return recipients
+	for _, field := range []string{"Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc"} {
+		delete(header, field)
+	}
+	var hidden []string
+	for _, addr := range recipients {
+		if remaining[addr.Address] {
+			hidden = append(hidden, addr.String())
+			delete(remaining, addr.Address)
+		}
+	}
+	if len(hidden) > 0 {
+		header["Bcc"] = []string{strings.Join(hidden, ", ")}
+	}
+	return nil
 }
 
 func headerContainsAddress(header mail.Header, field, address string) bool {
@@ -242,4 +293,22 @@ func newSMTPError(code int, enhanced smtp.EnhancedCode, message string) *smtp.SM
 		EnhancedCode: enhanced,
 		Message:      message,
 	}
+}
+
+// Unknown errors remain temporary so that configuration failures do not bounce mail.
+func deliveryReply(err error) *smtp.SMTPError {
+	var failure *graphError
+	if errors.As(err, &failure) {
+		switch {
+		case failure.status == http.StatusRequestEntityTooLarge || failure.code == "ErrorMessageSizeExceeded":
+			return newSMTPError(552, smtp.EnhancedCode{5, 3, 4}, "message too large")
+		case failure.code == "ErrorInvalidRecipients":
+			return newSMTPError(550, smtp.EnhancedCode{5, 1, 3}, "invalid recipients")
+		case failure.code == "ErrorInvalidMimeContent" || failure.code == "ErrorMimeContentInvalidBase64String":
+			return newSMTPError(554, smtp.EnhancedCode{5, 6, 0}, "invalid message format")
+		case failure.status == http.StatusTooManyRequests:
+			return newSMTPError(451, smtp.EnhancedCode{4, 7, 0}, "temporarily throttled")
+		}
+	}
+	return newSMTPError(451, smtp.EnhancedCode{4, 3, 0}, "message delivery failed")
 }

@@ -5,11 +5,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/mail"
 	"net/url"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -25,6 +30,8 @@ type graphMailHandler struct {
 	cred    azcore.TokenCredential
 	client  *http.Client
 	timeout time.Duration
+	mu      sync.Mutex
+	retryAt time.Time
 }
 
 // newGraphMailHandler creates a new graphMailHandler with a single ClientSecretCredential instance.
@@ -42,7 +49,7 @@ func newGraphMailHandler(config *appConfig) (*graphMailHandler, error) {
 	return &graphMailHandler{
 		config:  config,
 		cred:    cred,
-		client:  &http.Client{Timeout: graphRequestTimeout},
+		client:  &http.Client{Timeout: graphRequestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		timeout: graphRequestTimeout,
 	}, nil
 }
@@ -52,6 +59,9 @@ func (h *graphMailHandler) handleMessage(ctx context.Context, msg *mail.Message)
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
 
+	if err := h.throttled(); err != nil {
+		return err
+	}
 	mimeMessage, err := encodeMailMessage(msg)
 	if err != nil {
 		return fmt.Errorf("encodeMailMessage: %w", err)
@@ -64,7 +74,22 @@ func (h *graphMailHandler) handleMessage(ctx context.Context, msg *mail.Message)
 		return fmt.Errorf("GetToken: %w", err)
 	}
 
+	if err := h.throttled(); err != nil {
+		return err
+	}
+	start := time.Now()
+	defer func() {
+		slog.InfoContext(ctx, "Graph request", "id", ctx.Value(submissionKey{}), "elapsed", time.Since(start))
+	}()
 	if err := sendRawMimeMail(ctx, h.client, accessToken.Token, h.config.SenderEmail, mimeMessage); err != nil {
+		var failure *graphError
+		if errors.As(err, &failure) && failure.status == http.StatusTooManyRequests {
+			h.mu.Lock()
+			if failure.retryAt.After(h.retryAt) {
+				h.retryAt = failure.retryAt
+			}
+			h.mu.Unlock()
+		}
 		return fmt.Errorf("sendRawMimeMail: %w", err)
 	}
 
@@ -118,8 +143,53 @@ func sendRawMimeMail(ctx context.Context, client *http.Client, accessToken strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-		return fmt.Errorf("sendMail failed: %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		failure := &graphError{status: resp.StatusCode}
+		body := io.LimitReader(resp.Body, 64*1024)
+		if resp.StatusCode == http.StatusBadRequest {
+			var payload struct{ Error struct{ Code string } }
+			if json.NewDecoder(body).Decode(&payload) == nil {
+				switch payload.Error.Code {
+				case "ErrorInvalidRecipients", "ErrorMimeContentInvalidBase64String", "ErrorInvalidMimeContent", "ErrorMessageSizeExceeded":
+					failure.code = payload.Error.Code
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, body)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			failure.retryAt = retryDeadline(resp.Header.Get("Retry-After"), time.Now())
+		}
+		return failure
 	}
 	return nil
+}
+
+type graphError struct {
+	localBackoff bool
+	status       int
+	code         string
+	retryAt      time.Time
+}
+
+func (e *graphError) Error() string {
+	return fmt.Sprintf("sendMail failed: %d %s", e.status, http.StatusText(e.status))
+}
+
+// All sessions submit through the same mailbox. Never replay a sendMail POST.
+func (h *graphMailHandler) throttled() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if time.Now().Before(h.retryAt) {
+		return &graphError{status: http.StatusTooManyRequests, retryAt: h.retryAt, localBackoff: true}
+	}
+	return nil
+}
+
+func retryDeadline(value string, now time.Time) time.Time {
+	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+		return now.Add(time.Duration(seconds) * time.Second)
+	}
+	if deadline, err := http.ParseTime(value); err == nil {
+		return deadline
+	}
+	return now.Add(time.Second)
 }

@@ -6,7 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/mail"
 	"os"
@@ -45,13 +45,13 @@ func run(args []string) (exitCode int) {
 
 	cfg, err := loadConfig()
 	if err != nil {
-		log.Printf("fatal: %v", err)
+		slog.Error("startup failed", "error", err)
 		return 1
 	}
 
 	cleanupSentry, err := initSentry(cfg)
 	if err != nil {
-		log.Printf("fatal: initialize Sentry: %v", err)
+		slog.Error("Sentry initialization failed")
 		return 1
 	}
 	defer cleanupSentry()
@@ -65,7 +65,7 @@ func run(args []string) (exitCode int) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			hub.Recover(recovered)
-			log.Printf("panic: %v", recovered)
+			slog.Error("server panic")
 			exitCode = 2
 		}
 	}()
@@ -92,7 +92,7 @@ func run(args []string) (exitCode int) {
 	}
 	defer listener.Close()
 
-	log.Println("Starting server at", s.Addr)
+	slog.Info("starting SMTP server", "addr", s.Addr)
 	if err := serveSMTPServer(s, listener, shutdownCh, cancel, shutdownTimeout); err != nil {
 		return handleFatalError(ctx, err)
 	}
@@ -140,10 +140,12 @@ func serveSMTPServer(
 	case err := <-serverErrCh:
 		return err
 	case <-shutdownCh:
-		log.Println("Received interrupt signal, shutting down SMTP server...")
+		start := time.Now()
+		slog.Info("draining SMTP server", "active", activeSubmissions.Load())
 		shutdownCtx, stopShutdown := context.WithTimeout(context.Background(), timeout)
 		shutdownErr := s.Shutdown(shutdownCtx)
 		stopShutdown()
+		slog.Info("SMTP drain finished", "elapsed", time.Since(start), "active", activeSubmissions.Load(), "error", shutdownErr)
 		cancel()
 
 		// Shutdown closes listeners before waiting for active sessions, so Serve
@@ -192,6 +194,6 @@ func (bkd *smtpBackend) NewSession(c *smtp.Conn) (smtp.Session, error) {
 
 func handleFatalError(ctx context.Context, err error) int {
 	reportError(ctx, err)
-	log.Printf("fatal: %v", err)
+	slog.Error("server failed", "error", err)
 	return 1
 }
