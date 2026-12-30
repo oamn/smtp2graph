@@ -18,22 +18,18 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Resolve patch and multi-platform image digests
+      - name: Resolve patch and multi-platform builder digest
         run: |
           current=$(awk '/^go / {print $2}' go.mod)
           patch=$(go list -m -versions go | tr ' ' '\n' |
             awk -F. -v minor="${current%.*}" 'NF == 3 && $1 "." $2 == minor && $3 ~ /^[0-9]+$/ {print}' |
             sort -V | tail -1)
           [[ -n $patch && ${patch##*.} -ge ${current##*.} ]]
-          digest() {
-            docker buildx imagetools inspect "$1" | awk '/^Digest:/ {print $2}'
-          }
-          builder=$(digest "golang:$patch")
-          runtime=$(digest registry.access.redhat.com/ubi9/ubi-micro:latest)
-          [[ $builder =~ ^sha256:[a-f0-9]{64}$ && $runtime =~ ^sha256:[a-f0-9]{64}$ ]]
+          builder=$(docker buildx imagetools inspect "golang:$patch" | awk '/^Digest:/ {print $2}')
+          [[ $builder =~ ^sha256:[a-f0-9]{64}$ ]]
           go mod edit -go="$patch"
           echo "golang $patch" > .tool-versions
-          sed -i -E "s|golang:[^ ]+ AS builder|golang:$patch@$builder AS builder|;s|ubi-micro:latest@.*|ubi-micro:latest@$runtime|" Dockerfile
+          sed -i -E "s|golang:[^ ]+ AS builder|golang:$patch@$builder AS builder|" Dockerfile
           go mod tidy -diff
       - name: Propose updates
         env:

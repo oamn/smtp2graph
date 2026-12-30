@@ -129,9 +129,23 @@ go tool govulncheck ./...
 go test -race -cover ./...
 ```
 
+### Container smoke tests
+
+The runtime uses `scratch` with a static binary, the Go builder's CA bundle and UID/GID `65532:65532`. It has no shell or package manager.
+
+CI tests Linux amd64 and arm64 on pull requests and before publishing from main. To test locally with Docker Buildx, Bash and OpenSSL, choose a supported architecture (cross-architecture execution requires emulation).
+
+```sh
+arch=amd64
+docker buildx build --platform "linux/$arch" --load -t "smtp2graph:$arch" .
+bash .github/smoke/run.sh "$arch"
+```
+
+The smoke test checks the bundled CA certificates and runs the relay read-only on an internal Docker network. A Python test container simulates Entra and Graph over HTTPS and submits mail through SMTP. No tenant credentials or external mail delivery are involved.
+
 ### Dependency maintenance
 
-Dependabot checks Go modules including govulncheck. The weekly refresh workflow proposes draft PRs for Go patches within the current minor release and both image digests. Enable GitHub Actions PR creation in repository settings. Check CI before merging automated updates. PR builds target Linux amd64 and arm64.
+Dependabot checks Go modules including govulncheck. The weekly refresh workflow proposes draft PRs for Go patches within the current minor release and the Go builder image digest. Enable GitHub Actions PR creation in repository settings. Check CI before merging automated updates.
 
 ## License
 

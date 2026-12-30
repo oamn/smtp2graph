@@ -11,8 +11,7 @@ RUN update-ca-certificates --verbose
 ARG TARGETARCH
 RUN GOARCH=$TARGETARCH go build -trimpath -ldflags="-w -s -X main.revision=$REVISION" -o smtp2graph .
 
-FROM registry.access.redhat.com/ubi9/ubi-micro:latest@sha256:1e9b608b3cc00106edbb51b396c9cc4abd7f390b1bec3dbff769afd14ec12d03
-ARG REVISION
+FROM scratch
 WORKDIR /app
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /app/smtp2graph /app/smtp2graph
