@@ -12,7 +12,7 @@ import (
 	"net/mail"
 	"net/textproto"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +20,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 )
 
-func testRelay(t *testing.T, cfg *appConfig, transport roundTripFunc) (*graphMailHandler, string) {
+func testRelay(t *testing.T, cfg *appConfig, transport roundTripFunc) string {
 	t.Helper()
 	h := &graphMailHandler{config: cfg, timeout: time.Second, client: &http.Client{Transport: transport},
 		cred: tokenCredentialFunc(func(context.Context, policy.TokenRequestOptions) (azcore.AccessToken, error) {
@@ -31,7 +31,7 @@ func testRelay(t *testing.T, cfg *appConfig, transport roundTripFunc) (*graphMai
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(l) }()
 	t.Cleanup(func() { server.Close(); <-done })
-	return h, l.Addr().String()
+	return l.Addr().String()
 }
 
 func TestRelayTransactions(t *testing.T) {
@@ -39,7 +39,7 @@ func TestRelayTransactions(t *testing.T) {
 	cfg.MaxRecipients = 1
 	cfg.MaxMessageBytes = 256
 	messages := make(chan string, 2)
-	_, addr := testRelay(t, cfg, func(req *http.Request) (*http.Response, error) {
+	addr := testRelay(t, cfg, func(req *http.Request) (*http.Response, error) {
 		raw, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, req.Body))
 		if err != nil {
 			return nil, err
@@ -130,7 +130,7 @@ func TestRelayResponses(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			defer slog.SetDefault(old)
 			cfg := testServerConfig()
-			h, addr := testRelay(t, cfg, func(req *http.Request) (*http.Response, error) {
+			addr := testRelay(t, cfg, func(req *http.Request) (*http.Response, error) {
 				resp := graphResponse(req, tc.status, fmt.Sprintf(`{"error":{"code":"%s","message":"private"}}`, tc.code))
 				resp.Header.Set("Retry-After", "60")
 				return resp, nil
@@ -147,41 +147,42 @@ func TestRelayResponses(t *testing.T) {
 			if !strings.Contains(logs.String(), fmt.Sprintf(`"graph_status":%d`, tc.status)) {
 				t.Fatal(logs.String())
 			}
-			if tc.status == 429 {
-				if err := sendTestMessage(addr, cfg); err == nil || !strings.Contains(logs.String(), `"outcome":"backoff"`) || strings.Count(logs.String(), `"graph_status":429`) != 1 {
-					t.Fatalf("backoff: %v %s", err, logs.String())
-				}
-				if h.throttled() == nil {
-					t.Fatal("missing backoff")
-				}
-				h.mu.Lock()
-				h.retryAt = time.Now().Add(-time.Second)
-				h.mu.Unlock()
-				if h.throttled() != nil {
-					t.Fatal("expired backoff")
-				}
+			if tc.status == 429 && !strings.Contains(logs.String(), `"retry_at"`) {
+				t.Fatal(logs.String())
 			}
 		})
 	}
 }
 
-func TestSharedThrottle(t *testing.T) {
+func TestThrottleOnlyAffectsRejectedSubmission(t *testing.T) {
+	cfg := testServerConfig()
+	var calls atomic.Int32
+	addr := testRelay(t, cfg, func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			resp := graphResponse(req, http.StatusTooManyRequests, "")
+			resp.Header.Set("Retry-After", "60")
+			return resp, nil
+		}
+		return graphResponse(req, http.StatusAccepted, ""), nil
+	})
+	if err := sendTestMessage(addr, cfg); err == nil || !strings.Contains(err.Error(), "451") {
+		t.Fatalf("expected temporary rejection, got %v", err)
+	}
+	if err := sendTestMessage(addr, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("got %d requests, want one per submission", calls.Load())
+	}
+}
+
+func TestRetryDeadline(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	for value, want := range map[string]time.Duration{"60": time.Minute, "invalid": time.Second, now.Add(time.Hour).Format(http.TimeFormat): time.Hour} {
-		if got := retryDeadline(value, now).Sub(now); got != want {
+	for value, want := range map[string]time.Time{"60": now.Add(time.Minute), "invalid": {}, "": {}, now.Add(time.Hour).Format(http.TimeFormat): now.Add(time.Hour)} {
+		if got := retryDeadline(value, now); !got.Equal(want) {
 			t.Errorf("%s: %v", value, got)
 		}
 	}
-	h := &graphMailHandler{retryAt: now.Add(time.Minute), timeout: time.Second}
-	var wg sync.WaitGroup
-	for range 10 {
-		wg.Go(func() {
-			if deliveryReply(h.handleMessage(context.Background(), &mail.Message{})).Code != 451 {
-				t.Error("expected temporary rejection")
-			}
-		})
-	}
-	wg.Wait()
 }
 
 func FuzzRecipients(f *testing.F) {
@@ -237,4 +238,39 @@ func TestInterruptedSubmissionLog(t *testing.T) {
 		}
 	}()
 	_ = s.Data(strings.NewReader("plain"))
+}
+
+func TestMergedRecipientLines(t *testing.T) {
+	var raw strings.Builder
+	var recipients []mail.Address
+	for i := range 50 {
+		addr := mail.Address{Address: fmt.Sprintf("recipient-%02d@a-long-domain.example.com", i)}
+		recipients = append(recipients, addr)
+		if i < 25 {
+			fmt.Fprintf(&raw, "To: \"Last, First\" <%s>\r\n", addr.Address)
+		}
+	}
+	raw.WriteString("\r\nbody")
+	msg, err := parseMessage([]byte(raw.String()), nil, recipients)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := encodeMailMessage(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range bytes.Split(wire, []byte("\r\n")) {
+		if len(line) > 998 {
+			t.Fatalf("line is %d bytes", len(line))
+		}
+	}
+	parsed, err := mail.ReadMessage(bytes.NewReader(wire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"To", "Bcc"} {
+		if got := addressList(t, parsed, field); len(got) != 25 {
+			t.Fatalf("%s: got %d addresses", field, len(got))
+		}
+	}
 }

@@ -182,11 +182,7 @@ func logSubmission(ctx context.Context, id int64, size, recipients int, elapsed 
 	case result == nil:
 		logger = logger.With("graph_status", http.StatusAccepted)
 	case errors.As(deliveryErr, &failure):
-		if failure.localBackoff {
-			logger = logger.With("outcome", "backoff")
-		} else {
-			logger = logger.With("graph_status", failure.status)
-		}
+		logger = logger.With("graph_status", failure.status)
 		if !failure.retryAt.IsZero() {
 			logger = logger.With("retry_at", failure.retryAt)
 		}
@@ -221,10 +217,16 @@ func parseMessage(raw []byte, sender *mail.Address, recipients []mail.Address) (
 	return msg, nil
 }
 
+// Reserve the longest recipient prefix ("Bcc: ") and a trailing comma.
+const maxMailboxBytes = 998 - len("Bcc: ") - 1
+
 // The envelope controls delivery. Headers only choose visibility and display names.
 func reconcileRecipients(header mail.Header, recipients []mail.Address) error {
 	remaining := make(map[string]bool, len(recipients))
 	for _, addr := range recipients {
+		if len(addr.String()) > maxMailboxBytes {
+			return errors.New("recipient address too long")
+		}
 		remaining[addr.Address] = true
 	}
 	for key, values := range header {
@@ -248,13 +250,16 @@ func reconcileRecipients(header mail.Header, recipients []mail.Address) error {
 			}
 			for _, addr := range list {
 				if remaining[addr.Address] {
+					if len(addr.String()) > maxMailboxBytes {
+						addr.Name = ""
+					}
 					kept = append(kept, addr.String())
 					delete(remaining, addr.Address)
 				}
 			}
 		}
 		if len(kept) > 0 {
-			header[field] = []string{strings.Join(kept, ", ")}
+			header[field] = []string{foldRecipients(kept)}
 		}
 	}
 	for _, field := range []string{"Bcc", "Resent-To", "Resent-Cc", "Resent-Bcc"} {
@@ -268,9 +273,18 @@ func reconcileRecipients(header mail.Header, recipients []mail.Address) error {
 		}
 	}
 	if len(hidden) > 0 {
-		header["Bcc"] = []string{strings.Join(hidden, ", ")}
+		header["Bcc"] = []string{foldRecipients(hidden)}
 	}
 	return nil
+}
+
+// Fold only between complete mailboxes, preserving quoted display names.
+func foldRecipients(addresses []string) string {
+	value := strings.Join(addresses, ", ")
+	if len(value)+len("Bcc: ") <= 998 {
+		return value
+	}
+	return strings.Join(addresses, ",\r\n ")
 }
 
 func headerContainsAddress(header mail.Header, field, address string) bool {

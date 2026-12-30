@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,7 +13,6 @@ import (
 	"net/mail"
 	"net/url"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -30,8 +28,6 @@ type graphMailHandler struct {
 	cred    azcore.TokenCredential
 	client  *http.Client
 	timeout time.Duration
-	mu      sync.Mutex
-	retryAt time.Time
 }
 
 // newGraphMailHandler creates a new graphMailHandler with a single ClientSecretCredential instance.
@@ -59,9 +55,6 @@ func (h *graphMailHandler) handleMessage(ctx context.Context, msg *mail.Message)
 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
 
-	if err := h.throttled(); err != nil {
-		return err
-	}
 	mimeMessage, err := encodeMailMessage(msg)
 	if err != nil {
 		return fmt.Errorf("encodeMailMessage: %w", err)
@@ -74,22 +67,11 @@ func (h *graphMailHandler) handleMessage(ctx context.Context, msg *mail.Message)
 		return fmt.Errorf("GetToken: %w", err)
 	}
 
-	if err := h.throttled(); err != nil {
-		return err
-	}
 	start := time.Now()
 	defer func() {
 		slog.InfoContext(ctx, "Graph request", "id", ctx.Value(submissionKey{}), "elapsed", time.Since(start))
 	}()
 	if err := sendRawMimeMail(ctx, h.client, accessToken.Token, h.config.SenderEmail, mimeMessage); err != nil {
-		var failure *graphError
-		if errors.As(err, &failure) && failure.status == http.StatusTooManyRequests {
-			h.mu.Lock()
-			if failure.retryAt.After(h.retryAt) {
-				h.retryAt = failure.retryAt
-			}
-			h.mu.Unlock()
-		}
 		return fmt.Errorf("sendRawMimeMail: %w", err)
 	}
 
@@ -164,24 +146,13 @@ func sendRawMimeMail(ctx context.Context, client *http.Client, accessToken strin
 }
 
 type graphError struct {
-	localBackoff bool
-	status       int
-	code         string
-	retryAt      time.Time
+	status  int
+	code    string
+	retryAt time.Time
 }
 
 func (e *graphError) Error() string {
 	return fmt.Sprintf("sendMail failed: %d %s", e.status, http.StatusText(e.status))
-}
-
-// All sessions submit through the same mailbox. Never replay a sendMail POST.
-func (h *graphMailHandler) throttled() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if time.Now().Before(h.retryAt) {
-		return &graphError{status: http.StatusTooManyRequests, retryAt: h.retryAt, localBackoff: true}
-	}
-	return nil
 }
 
 func retryDeadline(value string, now time.Time) time.Time {
@@ -191,5 +162,5 @@ func retryDeadline(value string, now time.Time) time.Time {
 	if deadline, err := http.ParseTime(value); err == nil {
 		return deadline
 	}
-	return now.Add(time.Second)
+	return time.Time{}
 }
