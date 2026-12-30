@@ -145,8 +145,7 @@ func (s *smtpSession) Data(r io.Reader) (result error) {
 
 	msg, err := parseMessage(b, s.sender, s.recipients)
 	if err != nil {
-		smtpErr := newSMTPError(550, smtp.EnhancedCode{5, 6, 0}, "invalid message format")
-		return smtpErr
+		return invalidMessageReply()
 	}
 
 	deliveryErr = s.handler.handleMessage(context.WithValue(s.ctx, submissionKey{}, id), msg)
@@ -309,6 +308,10 @@ func newSMTPError(code int, enhanced smtp.EnhancedCode, message string) *smtp.SM
 	}
 }
 
+func invalidMessageReply() *smtp.SMTPError {
+	return newSMTPError(554, smtp.EnhancedCode{5, 6, 0}, "invalid message format")
+}
+
 // Unknown errors remain temporary so that configuration failures do not bounce mail.
 func deliveryReply(err error) *smtp.SMTPError {
 	var failure *graphError
@@ -319,7 +322,7 @@ func deliveryReply(err error) *smtp.SMTPError {
 		case failure.code == "ErrorInvalidRecipients":
 			return newSMTPError(550, smtp.EnhancedCode{5, 1, 3}, "invalid recipients")
 		case failure.code == "ErrorInvalidMimeContent" || failure.code == "ErrorMimeContentInvalidBase64String":
-			return newSMTPError(554, smtp.EnhancedCode{5, 6, 0}, "invalid message format")
+			return invalidMessageReply()
 		case failure.status == http.StatusTooManyRequests:
 			return newSMTPError(451, smtp.EnhancedCode{4, 7, 0}, "temporarily throttled")
 		}

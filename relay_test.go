@@ -85,6 +85,14 @@ func TestRelayTransactions(t *testing.T) {
 	command(502, "BDAT 6 LAST\r\nNOOP")
 	begin("large")
 	command(552, "BDAT 257 LAST\r\n"+strings.Repeat("x", 255))
+	begin("malformed")
+	command(354, "DATA")
+	if err := c.PrintfLine("Subject : Test\r\n\r\nbody\r\n."); err != nil {
+		t.Fatal(err)
+	}
+	if _, reply, err := c.ReadResponse(554); err != nil || !strings.HasPrefix(reply, "5.6.0 ") {
+		t.Fatalf("invalid MIME reply: %q, %v", reply, err)
+	}
 	begin("stale")
 	command(250, "RSET")
 	begin("visible")
